@@ -1,0 +1,954 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+
+local BasesFolder = workspace:FindFirstChild("Bases") or workspace:WaitForChild("Bases", 10)
+local PetsFolder = ReplicatedStorage:WaitForChild("Pets")
+local PlaySoundEvent = ReplicatedStorage:FindFirstChild("PlaySoundEvent")
+local ShowFullUI = ReplicatedStorage:FindFirstChild("ShowFullUI")
+local RebirthRequirements = require(ReplicatedStorage:WaitForChild("RebirthRequirements"))
+local RebirthRewards = require(ReplicatedStorage:WaitForChild("RebirthRewards"))
+local remoteEvent = ReplicatedStorage.MoneyAffect
+
+local GOLDEN_GEN_PASS_ID = 1680212322 
+local PREMIUM_TOOLS = {"Bat", "JumpCoil", "SpeedCoil"} 
+local UPGRADE_PRICE_INCREMENT = 1.25
+
+local RARITY_PRODUCT_IDS = {
+	Common = 0, 
+	Uncommon = 0,
+	Rare = 0,
+	Epic = 0,
+	Legendary = 0
+}
+
+local AttemptRebirth = ReplicatedStorage:FindFirstChild("AttemptRebirth") or Instance.new("RemoteFunction", ReplicatedStorage)
+AttemptRebirth.Name = "AttemptRebirth"
+
+local SellPetsEvent = ReplicatedStorage:FindFirstChild("SellPetsEvent") or Instance.new("RemoteEvent", ReplicatedStorage)
+SellPetsEvent.Name = "SellPetsEvent"
+
+local baseOwnership = {}
+local pendingSteals = {} 
+
+local rarityColors = {
+	Common = Color3.fromRGB(200, 200, 200),
+	Uncommon = Color3.fromRGB(75, 255, 75),
+	Rare = Color3.fromRGB(0, 170, 255),
+	Epic = Color3.fromRGB(170, 0, 255),
+	Legendary = Color3.fromRGB(255, 170, 0),
+	Mythic = Color3.fromRGB(255, 0, 0),
+	Secret = Color3.fromRGB(0, 0, 0)
+}
+
+local mutationColors = {
+	Gold = Color3.fromRGB(255, 215, 0),
+	Diamond = Color3.fromRGB(0, 187, 255),
+}
+
+local function checkGoldenPass(player)
+	local success, hasPass = pcall(function()
+		return MarketplaceService:UserOwnsGamePassAsync(player.UserId, GOLDEN_GEN_PASS_ID)
+	end)
+	return success and hasPass
+end
+
+local function getFeetOffset(petModel)
+	local root = petModel.PrimaryPart
+	local feet = petModel:FindFirstChild("Feet")
+	if root and feet then
+		return math.abs(root.Position.Y - (feet.Position.Y - (feet.Size.Y / 2)))
+	end
+	return 1.2 
+end
+
+local function syncGenDataToPlayer(player, baseFolder)
+	local genStatus = {}
+	local generators = baseFolder:FindFirstChild("Generators")
+	if generators then
+		for _, gen in pairs(generators:GetChildren()) do
+			local pet = gen:FindFirstChildOfClass("Model")
+			if pet then
+				local slotId = string.gsub(gen.Name, "Gen", "")
+				genStatus[slotId] = {
+					Name = pet:GetAttribute("RealName") or pet.Name,
+					Level = pet:GetAttribute("Level") or 1,
+					Mutation = pet:GetAttribute("Mutation") or "Normal"
+				}
+			end
+		end
+	end
+	player:SetAttribute("GenPetData", HttpService:JSONEncode(genStatus))
+end
+
+SellPetsEvent.OnServerEvent:Connect(function(player, selectedPetNames)
+	local moneyStat = player.leaderstats:FindFirstChild("Money")
+	if not moneyStat then return end
+
+	local totalValue = 0
+
+	local function getInventory()
+		local items = player.Backpack:GetChildren()
+		if player.Character then
+			for _, item in pairs(player.Character:GetChildren()) do
+				if item:IsA("Tool") then table.insert(items, item) end
+			end
+		end
+		return items
+	end
+
+	for _, petName in pairs(selectedPetNames) do
+		local inventory = getInventory()
+		for _, item in pairs(inventory) do
+			if item:IsA("Tool") and item.Name == petName then
+				local originalPet = PetsFolder:FindFirstChild(petName)
+				if originalPet then
+					local amountPerSec = originalPet:FindFirstChild("Amount") and originalPet.Amount.Value or 1
+					totalValue += (amountPerSec * 5)
+					item:Destroy()
+					break 
+				end
+			end
+		end
+	end
+
+	moneyStat.Value += totalValue
+
+	local base = baseOwnership[player.UserId]
+	if base then
+		syncGenDataToPlayer(player, base)
+	end
+end)
+
+local function handleStealPurchase(player, genPart)
+	local pet = genPart:FindFirstChildOfClass("Model")
+	if not pet then return end
+
+	local rarity = pet:FindFirstChild("Rarity") and pet.Rarity.Value or "Common"
+	local productId = RARITY_PRODUCT_IDS[rarity]
+
+	if productId and productId ~= 0 then
+		pendingSteals[player.UserId] = {
+			Gen = genPart,
+			PetName = pet:GetAttribute("RealName") or pet.Name,
+			PetLevel = pet:GetAttribute("Level") or 1,
+			Mutation = pet:GetAttribute("Mutation") or "Normal"
+		}
+		MarketplaceService:PromptProductPurchase(player, productId)
+	else
+		warn("No ProductID set for rarity: " .. rarity)
+	end
+end
+
+MarketplaceService.ProcessReceipt = function(receiptInfo)
+	local player = Players:GetPlayerByUserId(receiptInfo.PlayerId)
+	if not player then return Enum.ProductPurchaseDecision.NotProcessedYet end
+
+	local stealData = pendingSteals[player.UserId]
+	if stealData then
+		local targetGen = stealData.Gen
+		local currentPet = targetGen:FindFirstChildOfClass("Model")
+
+		if currentPet then currentPet:Destroy() end
+
+		local modelName = (stealData.Mutation ~= "Normal") and (stealData.PetName .. "_" .. stealData.Mutation) or stealData.PetName
+		local petModel = PetsFolder:FindFirstChild(modelName) or PetsFolder:FindFirstChild(stealData.PetName)
+
+		if petModel then
+			local tool = Instance.new("Tool")
+			tool.Name = stealData.PetName
+			tool:SetAttribute("RealName", stealData.PetName)
+			tool:SetAttribute("Level", stealData.PetLevel)
+			tool:SetAttribute("Mutation", stealData.Mutation)
+
+			local handle = petModel:FindFirstChild("Handle") or petModel.PrimaryPart:Clone()
+			handle.Name = "Handle"
+			handle.Parent = tool
+			tool.Parent = player.Backpack
+		end
+
+		local base = baseOwnership[player.UserId]
+		if base then syncGenDataToPlayer(player, base) end
+
+		pendingSteals[player.UserId] = nil
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+	return Enum.ProductPurchaseDecision.NotProcessedYet
+end
+
+local function updateGenUI(genPart)
+	local cp = genPart:FindFirstChild("ClaimPart")
+	local bank = genPart:FindFirstChild("StoredMoney")
+	if cp and bank then
+		local surface = cp:FindFirstChildWhichIsA("SurfaceGui")
+		if surface and surface:FindFirstChild("TextLabel") then
+			surface.TextLabel.Text = "$" .. bank.Value
+		end
+	end
+end
+
+local function setupHiddenStats(player)
+	local folder = player:FindFirstChild("HiddenStats") or Instance.new("Folder", player)
+	folder.Name = "HiddenStats"
+
+	local moneyMult = folder:FindFirstChild("MoneyMultiplier") or Instance.new("NumberValue", folder)
+	moneyMult.Name = "MoneyMultiplier"
+	if moneyMult.Value == 0 then moneyMult.Value = 1 end
+
+	local sCap = folder:FindFirstChild("SpeedCap") or Instance.new("NumberValue", folder)
+	sCap.Name = "SpeedCap"
+	if sCap.Value == 0 then sCap.Value = 50 end 
+
+	local iCap = folder:FindFirstChild("MaxInventory") or Instance.new("IntValue", folder)
+	iCap.Name = "MaxInventory"
+	if iCap.Value == 0 then iCap.Value = 5 end 
+
+	local walkSpeedStat = folder:FindFirstChild("WalkSpeed") or Instance.new("NumberValue", folder)
+	walkSpeedStat.Name = "WalkSpeed"
+	if walkSpeedStat.Value < 16 then walkSpeedStat.Value = 16 end
+
+	local applySpeed = function(char)
+		local hum = char:WaitForChild("Humanoid", 5)
+		if hum then hum.WalkSpeed = walkSpeedStat.Value end
+	end
+
+	player.CharacterAdded:Connect(applySpeed)
+	if player.Character then applySpeed(player.Character) end
+
+	walkSpeedStat.Changed:Connect(function(newSpeed)
+		local char = player.Character
+		if char and char:FindFirstChild("Humanoid") then
+			char.Humanoid.WalkSpeed = newSpeed
+		end
+	end)
+end
+
+local function getUpgradePrice(level)
+	return math.floor(100 * (UPGRADE_PRICE_INCREMENT ^ (level - 1)))
+end
+
+local function setupLevelUpPart(player, gen)
+	local levelUpPart = gen:FindFirstChild("LevelUpPart")
+	if not levelUpPart then return end
+
+	local click = levelUpPart:FindFirstChildOfClass("ClickDetector") or Instance.new("ClickDetector", levelUpPart)
+
+	local updatePriceLabel = function()
+		local pet = gen:FindFirstChildOfClass("Model")
+		local upgLvlPart = levelUpPart:FindFirstChild("UpgLvl")
+		local upgMainPart = levelUpPart:FindFirstChild("UpgMain")
+		local picGui = levelUpPart:WaitForChild("pic", 5) and levelUpPart.pic:FindFirstChild("SurfaceGui")
+		local lvlLabel = upgLvlPart and upgLvlPart:FindFirstChildWhichIsA("SurfaceGui"):FindFirstChildWhichIsA("TextLabel")
+		local priceLabel = upgMainPart and upgMainPart:FindFirstChildWhichIsA("SurfaceGui"):FindFirstChildWhichIsA("TextLabel")
+
+		if pet then
+			levelUpPart.Transparency = 0 
+			if upgLvlPart then upgLvlPart.Transparency = 1 end
+			if upgMainPart then upgMainPart.Transparency = 1 end
+			click.MaxActivationDistance = 32
+			local lvl = pet:GetAttribute("Level") or 1
+			if lvlLabel then
+				lvlLabel.Parent.Enabled = true
+				lvlLabel.Text = "Level " .. lvl .. "-" .. (lvl + 1)
+			end
+			if priceLabel then
+				priceLabel.Parent.Enabled = true
+				priceLabel.Text = "$" .. getUpgradePrice(lvl)
+			end
+			if picGui then picGui.Enabled = true end
+		else
+			levelUpPart.Transparency = 1 
+			click.MaxActivationDistance = 0
+			if lvlLabel then lvlLabel.Parent.Enabled = false end
+			if priceLabel then priceLabel.Parent.Enabled = false end
+			if picGui then picGui.Enabled = false end
+		end
+	end
+	click.MouseClick:Connect(function(plt)
+		if plt == player then
+			local pet = gen:FindFirstChildOfClass("Model")
+			if not pet then return end
+
+			local currentLvl = pet:GetAttribute("Level") or 1
+			local price = getUpgradePrice(currentLvl)
+
+			if player.leaderstats.Money.Value >= price then
+				player.leaderstats.Money.Value -= price
+				pet:SetAttribute("Level", currentLvl + 1)
+
+				if PlaySoundEvent then PlaySoundEvent:FireClient(player, "LevelUp") end
+
+				local attachment = Instance.new("Attachment")
+				attachment.WorldCFrame = levelUpPart.CFrame * CFrame.new(0, 2, 0)
+				attachment.Parent = workspace.Terrain 
+
+				local confetti = Instance.new("ParticleEmitter")
+				confetti.Texture = "rbxasset://textures/particles/sparkles_main.dds" 
+				confetti.Rate = 0 
+				confetti.LockedToPart = false 
+				confetti.EmissionDirection = Enum.NormalId.Top
+				confetti.Lifetime = NumberRange.new(1.5, 3)
+				confetti.Speed = NumberRange.new(25, 35)
+				confetti.SpreadAngle = Vector2.new(360, 360) 
+				confetti.Acceleration = Vector3.new(0, -35, 0) 
+				confetti.Drag = 1
+
+				confetti.Size = NumberSequence.new({
+					NumberSequenceKeypoint.new(0, 1.5), 
+					NumberSequenceKeypoint.new(1, 0)
+				})
+
+				confetti.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.new(1, 1, 0)), 
+					ColorSequenceKeypoint.new(0.5, Color3.new(1, 0, 0)), 
+					ColorSequenceKeypoint.new(1, Color3.new(0, 1, 0)) 
+				})
+
+				confetti.Parent = attachment
+
+
+				task.wait(0.1)
+				confetti:Emit(60) 
+
+				task.delay(4, function()
+					attachment:Destroy()
+				end)
+
+				updatePriceLabel()
+				local base = baseOwnership[player.UserId]
+				if base then syncGenDataToPlayer(player, base) end
+			else
+				if PlaySoundEvent then PlaySoundEvent:FireClient(player, "error") end
+			end
+		end
+	end)
+
+	gen.ChildAdded:Connect(updatePriceLabel)
+	gen.ChildRemoved:Connect(updatePriceLabel)
+	updatePriceLabel()
+end
+
+function placePetInGen(player, petName, genPart, baseFolder, optionalLevel, optionalMutation)
+	local nameParts = petName:split("_")
+	local cleanName = nameParts[1]
+	local detectedMutation = "Normal"
+
+	if nameParts[2] then
+		detectedMutation = nameParts[2]:sub(1,1):upper() .. nameParts[2]:sub(2):lower()
+	end
+
+	local mutationType = (optionalMutation and optionalMutation ~= "Normal") and optionalMutation or detectedMutation
+
+	local modelName = (mutationType ~= "Normal" and not petName:find("_")) and (petName .. "_" .. mutationType) or petName
+	local original = PetsFolder:FindFirstChild(modelName) or PetsFolder:FindFirstChild(petName)
+
+	if not original then 
+		warn("Could not find pet model for: " .. modelName)
+		return 
+	end
+
+	for _, child in pairs(genPart:GetChildren()) do
+		if child:IsA("Model") then child:Destroy() end
+	end
+
+	local petClone = original:Clone()
+	petClone:SetAttribute("Level", optionalLevel or 1)
+	petClone:SetAttribute("Mutation", mutationType) 
+	petClone:SetAttribute("RealName", cleanName)
+
+	petClone:PivotTo(genPart.CFrame * CFrame.new(0, getFeetOffset(petClone), 0))
+	petClone.Parent = genPart
+
+	if petClone.PrimaryPart and petClone.PrimaryPart:FindFirstChildOfClass("ProximityPrompt") then
+		petClone.PrimaryPart:FindFirstChildOfClass("ProximityPrompt"):Destroy()
+	end
+
+	for _, p in pairs(petClone:GetDescendants()) do 
+		if p:IsA("BasePart") then 
+			p.Anchored = true 
+		end 
+	end
+
+	local billboard = Instance.new("BillboardGui", petClone.PrimaryPart or petClone:FindFirstChildWhichIsA("BasePart"))
+	billboard.Size = UDim2.new(4, 0, 3, 0)
+	billboard.ExtentsOffset = Vector3.new(0, 3.5, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = 50
+	local layout = Instance.new("UIListLayout", billboard)
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+	local mutationGradients = {
+		Gold = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 215, 0)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 255, 150)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(180, 140, 0))
+		}),
+		Diamond = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 230, 255)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(200, 255, 255)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 130, 255))
+		}),
+		Rainbow = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 0, 0)),
+			ColorSequenceKeypoint.new(0.2, Color3.fromRGB(255, 255, 0)),
+			ColorSequenceKeypoint.new(0.4, Color3.fromRGB(0, 255, 0)),
+			ColorSequenceKeypoint.new(0.6, Color3.fromRGB(0, 255, 255)),
+			ColorSequenceKeypoint.new(0.8, Color3.fromRGB(0, 0, 255)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 0, 255))
+		})
+	}
+
+	local function createLabel(text, color, order, mType)
+		local label = Instance.new("TextLabel", billboard)
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.new(1, 0, 0.2, 0)
+		label.Font = Enum.Font.GothamBold
+		label.Text = text
+		label.TextColor3 = Color3.new(1, 1, 1) 
+		label.TextScaled = true
+		label.TextStrokeTransparency = 0
+		label.LayoutOrder = order
+
+		if mType and mutationGradients[mType] then
+			local gradient = Instance.new("UIGradient", label)
+			gradient.Color = mutationGradients[mType]
+
+			if mType == "Rainbow" then
+				task.spawn(function()
+					while gradient and gradient.Parent do
+						gradient.Offset = Vector2.new(gradient.Offset.X + 0.05, 0)
+						if gradient.Offset.X >= 1 then gradient.Offset = Vector2.new(-1, 0) end
+						task.wait(0.03)
+					end
+				end)
+			else
+				gradient.Rotation = 45
+			end
+		else
+			label.TextColor3 = color 
+		end
+		return label
+	end
+
+	if mutationType ~= "Normal" then
+		createLabel(mutationType:upper(), Color3.new(1,1,1), 0, mutationType)
+	end
+
+	createLabel(cleanName, Color3.new(1,1,1), 1)
+
+	local rarity = petClone:FindFirstChild("Rarity") and petClone.Rarity.Value or "Common"
+	createLabel(rarity, rarityColors[rarity] or Color3.new(1,1,1), 2)
+
+	local levelLabel = createLabel("Lvl: " .. (optionalLevel or 1), Color3.fromRGB(255, 255, 0), 3)
+	local incomeLabel = createLabel("", Color3.fromRGB(0, 255, 0), 4)
+
+	local function updateText()
+		if not player:FindFirstChild("HiddenStats") then return end
+		local mult = player.HiddenStats.MoneyMultiplier.Value
+		local lvl = petClone:GetAttribute("Level") or 1
+		local baseAmt = (petClone:FindFirstChild("Amount") and petClone.Amount.Value) or 1
+
+		if genPart.Name == "GoldenGen" and checkGoldenPass(player) then
+			mult *= 2
+		end
+
+		incomeLabel.Text = "$" .. math.floor((baseAmt * lvl) * mult) .. "/sec"
+		levelLabel.Text = "Lvl: " .. lvl
+	end
+
+	updateText()
+	player.HiddenStats.MoneyMultiplier.Changed:Connect(updateText)
+	petClone:GetAttributeChangedSignal("Level"):Connect(updateText)
+
+	syncGenDataToPlayer(player, baseFolder)
+end
+
+function setupSingleGenerator(player, gen, base)
+	local bank = gen:FindFirstChild("StoredMoney") or Instance.new("IntValue", gen)
+	bank.Name = "StoredMoney"
+
+	local cp = gen:FindFirstChild("ClaimPart")
+	if cp then
+		for _, bGui in pairs(cp:GetChildren()) do
+			if bGui:IsA("BillboardGui") then bGui.Enabled = false end
+		end
+
+		local sGui = cp:FindFirstChildWhichIsA("SurfaceGui")
+		if sGui then
+			sGui.Enabled = true
+			local label = sGui:FindFirstChildWhichIsA("TextLabel")
+			if label then label.Text = "$0" end
+		end
+	end
+
+	local lup = gen:FindFirstChild("LevelUpPart")
+	if lup then
+		for _, bGui in pairs(lup:GetChildren()) do
+			if bGui:IsA("BillboardGui") then bGui.Enabled = false
+			elseif bGui:IsA("SurfaceGui") then bGui.Enabled = true
+			end
+		end
+	end
+
+	task.spawn(function()
+		while gen.Parent ~= nil do
+			task.wait(1)
+			local pet = gen:FindFirstChildOfClass("Model")
+			if pet and player and player:FindFirstChild("HiddenStats") then
+				local lvl = pet:GetAttribute("Level") or 1
+				local mult = player.HiddenStats.MoneyMultiplier.Value
+				local amountObj = pet:FindFirstChild("Amount")
+				local baseAmt = amountObj and amountObj.Value or 1
+
+				if gen.Name == "GoldenGen" and checkGoldenPass(player) then
+					mult *= 2
+				end
+
+				bank.Value += math.floor(baseAmt * lvl * mult)
+				updateGenUI(gen)
+			end
+		end
+	end)
+
+	local pPrompt = gen:FindFirstChild("PlacePrompt") or Instance.new("ProximityPrompt", gen)
+	pPrompt.Triggered:Connect(function(plt)
+		if plt ~= player then 
+			print(plt.Name .. " tried to interact with " .. player.Name .. "'s base!")
+			return 
+		end
+
+		local currentPet = gen:FindFirstChildOfClass("Model")
+		local heldTool = plt.Character and plt.Character:FindFirstChildOfClass("Tool")
+
+		if not currentPet and heldTool then
+			local pName = heldTool:GetAttribute("RealName") or heldTool.Name
+			local pLvl = heldTool:GetAttribute("Level") or 1 
+			local pMut = heldTool:GetAttribute("Mutation") or "Normal"
+
+			print(string.format(">>> [PLACING] Placing Tool Level: %s", tostring(pLvl)))
+
+			placePetInGen(player, pName, gen, base, pLvl, pMut)
+			heldTool:Destroy()
+
+		elseif currentPet and not heldTool then
+			local pName = currentPet:GetAttribute("RealName") or currentPet.Name
+			local pLvl = currentPet:GetAttribute("Level") or 1
+			local pMut = currentPet:GetAttribute("Mutation") or "Normal"
+
+			local modelName = (pMut ~= "Normal") and (pName .. "_" .. pMut) or pName
+			local originalTemplate = PetsFolder:FindFirstChild(modelName) or PetsFolder:FindFirstChild(pName)
+
+			if originalTemplate then
+				local newTool = Instance.new("Tool")
+				newTool.Name = pName
+				newTool:SetAttribute("RealName", pName)
+				newTool:SetAttribute("Level", pLvl)
+				newTool:SetAttribute("Mutation", pMut)
+
+				local handle = Instance.new("Part")
+				handle.Name = "Handle"
+				handle.Size = Vector3.new(1, 1, 1)
+				handle.Transparency = 1 
+				handle.CanCollide = false
+				handle.Parent = newTool
+
+				local petModelClone = originalTemplate:Clone()
+				petModelClone.Name = "VisualModel"
+				petModelClone.Parent = newTool
+
+				for _, part in pairs(petModelClone:GetDescendants()) do
+					if part:IsA("BasePart") then
+						if part.Name == "Primaryu" or part.Name == "Feet" or 
+							part.Name == "HumanoidRootPart" or part.Name == "epilepsy" then
+							part.Transparency = 1
+						else
+							part.Transparency = 0 
+						end
+
+						part.Anchored = false 
+						part.CanCollide = false
+						part.Massless = true
+
+						local weld = Instance.new("WeldConstraint")
+						weld.Part0 = handle
+						weld.Part1 = part
+						weld.Parent = part
+					elseif part:IsA("ProximityPrompt") or part:IsA("BillboardGui") then
+						part:Destroy()
+					end
+				end
+
+				petModelClone:PivotTo(handle.CFrame)
+				newTool.Parent = plt.Backpack
+				currentPet:Destroy()
+				syncGenDataToPlayer(player, base)
+			end
+		end
+	end)
+
+	if cp then
+		cp.Touched:Connect(function(hit)
+			local char = hit.Parent
+			local plt = Players:GetPlayerFromCharacter(char)
+
+			if plt == player then
+				local tool = char:FindFirstChildOfClass("Tool")
+
+				if tool and (PetsFolder:FindFirstChild(tool.Name) or tool:GetAttribute("RealName")) then
+					if not gen:FindFirstChildOfClass("Model") then
+						if gen.Name == "GoldenGen" and not checkGoldenPass(plt) then
+							MarketplaceService:PromptGamePassPurchase(plt, GOLDEN_GEN_PASS_ID)
+							return
+						end
+
+						local savedLevel = tool:GetAttribute("Level") or 1
+						local savedMutation = tool:GetAttribute("Mutation") or "Normal"
+						local petRealName = tool:GetAttribute("RealName") or tool.Name
+
+						placePetInGen(player, petRealName, gen, base, savedLevel, savedMutation)
+						tool:Destroy()
+						return
+					end
+				end
+
+				if bank.Value > 0 then
+				end
+			end
+		end)
+	end
+
+	if cp then
+		cp.Touched:Connect(function(hit)
+			local char = hit.Parent
+			local plt = Players:GetPlayerFromCharacter(char)
+
+			if plt == player then
+				local tool = char:FindFirstChildOfClass("Tool")
+				if tool and (PetsFolder:FindFirstChild(tool.Name) or tool:GetAttribute("RealName")) then
+
+					if gen.Name == "GoldenGen" and not checkGoldenPass(plt) then
+						MarketplaceService:PromptGamePassPurchase(plt, GOLDEN_GEN_PASS_ID)
+						return
+					end
+
+					if not gen:FindFirstChildOfClass("Model") then
+						placePetInGen(player, tool:GetAttribute("RealName") or tool.Name, gen, base, tool:GetAttribute("Level") or 1, tool:GetAttribute("Mutation") or "Normal")
+						tool:Destroy()
+						return
+					end
+				end
+
+				if bank.Value > 0 then
+					local totalGained = bank.Value
+					local char = player.Character
+					local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+					player.leaderstats.Money.Value += totalGained
+					bank.Value = 0
+					updateGenUI(gen)
+
+					if hrp then
+						local splitAmount = math.floor(totalGained / 5)
+
+						for i = 1, 5 do
+							local coin = ReplicatedStorage.CoinDrop.CoinDrop:Clone()
+							coin.CanCollide = true 
+							coin.Anchored = false
+							coin.Position = hrp.Position + Vector3.new(0, 2, 0) 
+							coin.Parent = workspace
+
+							pcall(function() coin:SetNetworkOwner(player) end)
+
+							local velocity = Vector3.new(math.random(-15, 15), 20, math.random(-15, 15))
+							coin.AssemblyLinearVelocity = velocity
+
+							local hasHitFloor = false
+							local touchConn
+
+							touchConn = coin.Touched:Connect(function(hit)
+								if hit:IsDescendantOf(char) or hit.Name == "CoinDrop" then return end
+
+								if not hasHitFloor then
+									hasHitFloor = true
+									touchConn:Disconnect() 
+
+									task.wait(0.5)
+
+									if coin and coin.Parent and hrp then
+										coin.CanCollide = false 
+										coin.Anchored = true 
+
+										local tweenDuration = 1.2
+										local tweenInfo = TweenInfo.new(tweenDuration, Enum.EasingStyle.Cubic, Enum.EasingDirection.In)
+										local move = game:GetService("TweenService"):Create(coin, tweenInfo, {Position = hrp.Position})
+										move:Play()
+
+										local trackConn
+										trackConn = game:GetService("RunService").Heartbeat:Connect(function()
+											if coin and coin.Parent and hrp and hrp.Parent then
+												coin.CFrame = coin.CFrame:Lerp(CFrame.new(hrp.Position), 0.08)
+											else
+												if trackConn then trackConn:Disconnect() end
+											end
+										end)
+
+										move.Completed:Connect(function()
+											if trackConn then trackConn:Disconnect() end
+											coin:Destroy()
+											remoteEvent:FireClient(player, "ShowMoneyPopup", splitAmount)
+										end)
+									end
+								end
+							end)
+
+							task.delay(5, function()
+								if coin and coin.Parent then 
+									if touchConn then touchConn:Disconnect() end
+									coin:Destroy() 
+								end
+							end)
+						end
+					end
+
+					if PlaySoundEvent then PlaySoundEvent:FireClient(player, "Coins") end
+				end
+			end
+		end)
+	end
+
+	setupLevelUpPart(player, gen)
+end
+
+AttemptRebirth.OnServerInvoke = function(player)
+	print("--- REBIRTH ATTEMPT STARTED: " .. player.Name .. " ---")
+
+	local ls = player:FindFirstChild("leaderstats")
+	local hs = player:FindFirstChild("HiddenStats")
+	if not ls or not hs then 
+		print("DEBUG: leaderstats or HiddenStats missing!")
+		return false, "Error" 
+	end
+
+	local nextRBLevel = ls.Rebirths.Value + 1
+	local reqs = RebirthRequirements[nextRBLevel]
+
+	if not reqs then 
+		print("DEBUG: No requirements found for level " .. nextRBLevel)
+		return false, "Max Rebirth Level Reached!" 
+	end
+
+	local base = baseOwnership[player.UserId]
+	if not base then 
+		print("DEBUG: Player has no base in baseOwnership table!")
+		return false, "Base not assigned!" 
+	end
+
+	local petsInBase = {}
+	print("DEBUG: Scanning base descendants for models...")
+	for _, item in pairs(base:GetDescendants()) do
+		if item:IsA("Model") and item.Parent:IsA("BasePart") then
+			local petName = item:GetAttribute("RealName") or item.Name
+			table.insert(petsInBase, petName)
+			print("DEBUG: Found pet in base: '" .. petName .. "'")
+		end
+	end
+
+	local canRebirth = true
+	local errorMessage = ""
+
+	print("DEBUG: Checking Money. Has: " .. ls.Money.Value .. " | Needs: " .. reqs.MoneyNeeded)
+	if ls.Money.Value < reqs.MoneyNeeded then
+		canRebirth = false
+		errorMessage = "Not enough money!"
+		print("DEBUG: FAILED Money Check")
+	end
+
+	if reqs.PetsNeeded then
+		print("DEBUG: Rebirth requires pets: " .. table.concat(reqs.PetsNeeded, ", "))
+		for _, requiredPetName in pairs(reqs.PetsNeeded) do
+			local found = false
+			for _, petName in pairs(petsInBase) do
+				if petName == requiredPetName then
+					found = true
+					break
+				end
+			end
+
+			if not found then
+				canRebirth = false
+				errorMessage = "Missing pet: " .. requiredPetName
+				print("DEBUG: FAILED Pet Check. Missing: " .. requiredPetName)
+				break
+			else
+				print("DEBUG: PASSED Check for " .. requiredPetName)
+			end
+		end
+	else
+		print("DEBUG: No PetsNeeded found in module for this level.")
+	end
+
+	if not canRebirth then
+		print("DEBUG: REBIRTH REJECTED: " .. errorMessage)
+		if PlaySoundEvent then PlaySoundEvent:FireClient(player, "error") end
+		return false, errorMessage
+	end
+
+	print("DEBUG: REBIRTH GRANTED!")
+	ls.Money.Value = 0
+	ls.Rebirths.Value = nextRBLevel 
+	hs.WalkSpeed.Value = 16
+
+	local reward = RebirthRewards.GetReward(nextRBLevel)
+	if reward then
+		hs.MoneyMultiplier.Value = reward.Multiplier or hs.MoneyMultiplier.Value
+		if reward.SpeedCapBonus then hs.SpeedCap.Value += reward.SpeedCapBonus end
+		if reward.InventoryBonus then hs.MaxInventory.Value += reward.InventoryBonus end
+
+		if reward.UnlockFolder then
+			local folder = base:FindFirstChild(reward.UnlockFolder)
+			if folder then
+				for _, item in pairs(folder:GetDescendants()) do
+					if item:IsA("BasePart") then
+						item.Transparency = (item.Name == "Window") and 0.7 or 0
+						item.CanCollide = true
+					elseif item:IsA("SurfaceGui") then
+						item.Enabled = true
+					elseif item:IsA("BillboardGui") then
+						item.Enabled = false
+					end
+				end
+
+				for _, gen in pairs(folder:GetChildren()) do
+					if string.match(gen.Name, "Gen") then
+						gen.Parent = base.Generators
+						setupSingleGenerator(player, gen, base)
+					end
+				end
+			end
+		end
+	end
+
+	if PlaySoundEvent then PlaySoundEvent:FireClient(player, "Rebirth") end
+	return true, "Rebirth Successful!"
+end
+
+local function setupPlayerBase(player)
+	setupHiddenStats(player)
+	local base = nil
+	for _, folder in pairs(BasesFolder:GetChildren()) do
+		local ownedBySomeone = false
+		for _, ownerBase in pairs(baseOwnership) do if ownerBase == folder then ownedBySomeone = true end end
+		if not ownedBySomeone then
+			base = folder
+			baseOwnership[player.UserId] = base
+			break
+		end
+	end
+	if not base then return end
+
+	local currentRB = player.leaderstats.Rebirths.Value
+	local generators = base:FindFirstChild("Generators")
+
+	for _, gen in pairs(generators:GetChildren()) do
+		setupSingleGenerator(player, gen, base)
+	end
+
+	for i = 1, currentRB do
+		local rew = RebirthRewards.GetReward(i)
+		if rew and rew.UnlockFolder then
+			local folder = base:FindFirstChild(rew.UnlockFolder)
+			if folder then
+				for _, item in pairs(folder:GetDescendants()) do
+					if item:IsA("BasePart") then
+						item.Transparency = (item.Name == "Window") and 0.7 or 0
+						item.CanCollide = true
+					elseif item:IsA("SurfaceGui") or item:IsA("BillboardGui") then
+						item.Enabled = true
+					end
+				end
+				for _, gen in pairs(folder:GetChildren()) do
+					if string.match(gen.Name, "Gen") then
+						gen.Parent = generators
+						setupSingleGenerator(player, gen, base) 
+					end
+				end
+			end
+		end
+	end
+
+	local savedData = player:GetAttribute("GenPetData")
+	if savedData and savedData ~= "" then
+		local petTable = HttpService:JSONDecode(savedData)
+		for slotId, data in pairs(petTable) do
+			local targetGen = generators:FindFirstChild("Gen" .. slotId)
+			if targetGen then 
+				placePetInGen(player, data.Name, targetGen, base, data.Level, data.Mutation) 
+			end
+		end
+	end
+
+	local mainClaim = base:FindFirstChild("ClaimPart")
+	if mainClaim then
+		mainClaim.Touched:Connect(function(hit)
+			local char = hit.Parent
+			local plt = Players:GetPlayerFromCharacter(char)
+
+			if plt == player then
+				local tool = char:FindFirstChildOfClass("Tool")
+
+				if tool then
+					local petName = tool:GetAttribute("RealName") or tool.Name
+
+					if PetsFolder:FindFirstChild(petName) or tool:GetAttribute("RealName") then
+						for _, g in pairs(generators:GetChildren()) do 
+							if not g:FindFirstChildOfClass("Model") then
+
+								if g.Name == "GoldenGen" and not checkGoldenPass(plt) then
+									MarketplaceService:PromptGamePassPurchase(plt, GOLDEN_GEN_PASS_ID)
+									return
+								end
+
+								local toolLevel = tonumber(tool:GetAttribute("Level")) or 1
+								local toolMutation = tool:GetAttribute("Mutation") or "Normal"
+
+								print("Placing " .. petName .. " at Level: " .. toolLevel .. " with Mutation: " .. toolMutation)
+
+								placePetInGen(player, petName, g, base, toolLevel, toolMutation)
+
+								tool:Destroy()
+								break 
+							end
+						end
+					end
+				end
+			end
+		end)
+	end
+
+	task.spawn(function()
+		while player and player.Parent do
+			local char = player.Character
+			local tool = char and char:FindFirstChildOfClass("Tool")
+			local isHolding = tool and (PetsFolder:FindFirstChild(tool.Name) or tool:GetAttribute("RealName"))
+
+			for _, otherBase in pairs(BasesFolder:GetChildren()) do
+				local targetGenerators = otherBase:FindFirstChild("Generators")
+				if targetGenerators then
+					for _, g in pairs(targetGenerators:GetChildren()) do
+						local pet = g:FindFirstChildOfClass("Model")
+						if g:FindFirstChild("PlacePrompt") then g.PlacePrompt.Enabled = (otherBase == base and isHolding and not pet) end
+						if g:FindFirstChild("StealPrompt") then g.StealPrompt.Enabled = (otherBase ~= base and pet ~= nil) end
+					end
+				end
+			end
+			task.wait(0.4)
+		end
+	end)
+end
+
+Players.PlayerAdded:Connect(function(player)
+	player:GetAttributeChangedSignal("DataLoaded"):Connect(function()
+		if player:GetAttribute("DataLoaded") then setupPlayerBase(player) end
+	end)
+end)
